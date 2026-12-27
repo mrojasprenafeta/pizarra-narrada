@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pizarra narrada</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f5f7;--board:#fff;--ink:#1d2430;--soft:#667085;--ok:#1769d2;--bad:#d0342c;--rule:#7a4fd0;--hi:#b45f00;--edge:#d5d9e0}
+@media (prefers-color-scheme:dark){:root{--bg:#12151b;--board:#1a1f28;--ink:#eef1f6;--soft:#9aa5b5;--ok:#6cb0ff;--bad:#ff7b72;--rule:#bb9bff;--hi:#ffb454;--edge:#343c49}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:16px "Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:10px;padding:12px}
+header,.bar{width:100%;max-width:1150px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+h1{font-size:20px;margin:0;flex:1}
+#board{position:relative;width:100%;max-width:min(1150px,calc((100vh - 250px)*1.754));min-width:min(100%,560px);background:var(--board);border:1px solid var(--edge);border-radius:12px}
+svg{display:block;width:100%}
+#caption{width:100%;max-width:1150px;min-height:3.9em;font-size:22px;line-height:1.3;text-align:center}
+#msg{color:var(--hi);font-size:14px;min-height:1.4em}
+button,select{font:inherit;color:inherit;background:var(--board);border:1px solid var(--edge);border-radius:8px;padding:8px 14px}
+button{cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+select{max-width:300px}
+#start{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:32px;font-weight:600;padding:20px 52px;background:var(--ok);color:var(--board);border:0;border-radius:14px}
+#start[hidden]{display:none}
+text.t{font-family:inherit;paint-order:stroke;stroke:var(--board);stroke-width:3px;stroke-linejoin:round}
+.pop{animation:pop .4s ease-out both;transform-box:fill-box;transform-origin:center}
+.fade{animation:fade .6s both}
+.trace{stroke-dasharray:1 2;animation:trace .8s ease-out both}
+.late{animation:fade .3s .6s both}
+@keyframes pop{from{opacity:0;transform:scale(.2)}}
+@keyframes fade{from{opacity:0}}
+@keyframes trace{from{stroke-dashoffset:1;opacity:0}8%{opacity:1}to{stroke-dashoffset:0}}
+</style>
+</head>
+<body>
+<header><h1 id="title">Cargando…</h1><label>Tema <select id="lesson"></select></label></header>
+<div id="board"><svg id="svg" viewBox="0 0 1000 570" role="img" aria-label="Dibujo de la explicación"></svg><button id="start" hidden>Empezar</button></div>
+<div id="caption"></div>
+<div class="bar">
+  <button id="prev">Anterior</button><button id="pause">Pausa</button><button id="repeat">Repetir</button><button id="next">Siguiente</button>
+  <span id="count"></span><span style="flex:1"></span>
+  <label><input type="checkbox" id="mute"> Sin voz</label>
+  <label>Voz <select id="voice"></select></label>
+  <label>Velocidad <select id="rate"><option value="0.8">0,8×</option><option value="0.9">0,9×</option><option value="1" selected>1×</option><option value="1.15">1,15×</option><option value="1.3">1,3×</option><option value="1.5">1,5×</option></select></label>
+</div>
+<div id="msg"></div>
+
+<!-- Los contenidos están en lecciones.js; aquí solo está el motor. -->
+<script id="motor">
+const $ = id => document.getElementById(id), svg = $("svg"), synth = window.speechSynthesis;
+let lessons = null, lesson = null, idx = 0, run = 0, voices = [], utter = null, timers = [];
+let state = "idle";   // idle | playing | paused | ended
+let pending = null;   // {key, step}: lo nuevo que espera su turno
+let cps = 14.5;       // caracteres por segundo a 1x; se ajusta sola con la voz real
+
+/* ---- librerías (CDN, versión fija). Si alguna falla, se dibuja con SVG simple ---- */
+const CDN = "https://cdn.jsdelivr.net/npm/";
+const LIBS = {
+  rough:   ["roughjs@4.6.6/bundled/rough.js", "sha384-1NLkwxMO2sOqcq7rQkFBhIAUJtbt8ziLxhVKVgKfFGMEU8pF+GEq5LVogviveup6"],
+  lucide:  ["lucide@1.94.0/dist/umd/lucide.min.js", "sha384-79V7K2ABx1XIcmhJL1nqxIhJIS15boHtocvm5iUGC1xZ+f/rBP81SSy2YJm/k6OG"],
+  mermaid: ["mermaid@11.17.2/dist/mermaid.min.js", "sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2"]
+};
+const libs = {};
+function lib(name){ // promesa: la librería, o null si no cargó
+  return libs[name] ||= new Promise(res => {
+    const s = document.createElement("script");
+    const end = () => { if (!window[name]) libs[name] = null; res(window[name] || null); };
+    s.onload = s.onerror = end; setTimeout(end, 20000);
+    s.crossOrigin = "anonymous"; s.integrity = LIBS[name][1]; s.src = CDN + LIBS[name][0];
+    document.head.appendChild(s);
+  });
+}
+function redraw(){ // repinta lo visible (llegó una librería o cambió el tema)
+  if (!lesson || state === "playing") return;
+  drawBefore(idx);
+  if (state !== "idle") paintNow(lesson.steps[idx].draw);
+}
+const dark = window.matchMedia ? matchMedia("(prefers-color-scheme:dark)") : {matches:false};
+let diagrams = {}, diagramId = 0;
+function diagram(src){ // {svg} cuando está listo; se prepara apenas se leen las lecciones
+  if (diagrams[src]) return diagrams[src];
+  const o = diagrams[src] = {svg:null};
+  o.ready = lib("mermaid").then(async m => {
+    if (!m){ if (diagrams[src] === o) delete diagrams[src]; return null; }
+    m.initialize({startOnLoad:false, securityLevel:"strict", suppressErrorRendering:true, look:"handDrawn", handDrawnSeed:7,
+      theme:dark.matches ? "dark" : "default", fontFamily:'"Segoe UI",system-ui,sans-serif'});
+    return o.svg = (await m.render("mmd" + (++diagramId), src)).svg;
+  }).catch(e => { console.warn("Mermaid:", e); o.error = String(e.message || e).split("\n")[0]; return null; });
+  return o;
+}
+
+/* ---- dibujo ---- */
+let root = svg, stepMs = 4000, gen = null;
+function el(tag, attrs, cls, parent = root){
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (cls) e.setAttribute("class", cls);
+  parent.appendChild(e); return e;
+}
+// Traza un camino a mano alzada con rough.js, o limpio si no está.
+function sketch(d, col, anim, o = {}){
+  const st = {fill:"none", stroke:col, "stroke-width":o.width || 2.6, "stroke-linecap":"round", "stroke-linejoin":"round"};
+  const area = p => el("path", {d:p, fill:col, "fill-opacity":.13, stroke:"none"}, anim ? "fade" : "");
+  const strokes = list => o.stroke === false ? 0 : list.forEach((p, i) =>
+    el("path", {...st, d:p, ...(o.dash ? {"stroke-dasharray":"12 9"} : {pathLength:1}), ...(anim ? {style:"animation-delay:" + (i/list.length*.6 + (o.delay || 0)).toFixed(2) + "s"} : {})},
+      anim ? (o.dash ? "fade" : "trace") : ""));
+  if (!window.rough){ if (o.fill) area(d); return strokes([d]); }
+  gen ||= rough.generator();
+  let seed = 7; for (const c of d) seed = (seed*31 + c.charCodeAt(0)) % 2147483647;
+  const r = gen.path(d, {seed:seed || 1, roughness:o.rough ?? 1.1, bowing:1, disableMultiStroke:!o.double,
+    ...(o.fill ? {fill:"#000", fillStyle:o.fill === "hachure" ? "hachure" : "solid", hachureGap:9, fillWeight:1.5} : {})});
+  for (const s of r.sets){
+    const p = gen.opsToPath(s, 1);
+    if (s.type === "fillPath") area(p);
+    else if (s.type === "fillSketch") el("path", {...st, "stroke-width":1.5, "stroke-opacity":.4, d:p}, anim ? "fade" : "");
+    else strokes(p.split(/(?=M)/).filter(x => x.trim()));
+  }
+}
+const LEN = {dot:2, cross:2, ring:2, line:4, arrow:4, box:4, ellipse:4, text:2, icon:2};
+const AREA = [40,50,920,490]; // lugar de un diagrama Mermaid si no se indica p
+const oval = (x, y, rx, ry) => `M${x-rx} ${y}A${rx} ${ry} 0 1 1 ${x+rx} ${y}A${rx} ${ry} 0 1 1 ${x-rx} ${y}`;
+function label(d, x, y, size, col, anim, halo = true){
+  const e = el("text", {x, y, fill:col, "font-size":size, "font-weight":d.bold ? 700 : 400, "text-anchor":d.anchor || "start",
+    ...(halo ? {} : {style:"stroke:none"}), ...(d.rot ? {transform:`rotate(${d.rot} ${x} ${y})`} : {})}, "t" + (anim ? " fade" : ""));
+  String(d.text).split("\n").forEach((s, i) => { el("tspan", {x, y:y+i*size*1.3}, "", e).textContent = s; });
+}
+function inside(d, x, y, col, anim){ // texto centrado dentro de una figura
+  if (!d.text) return;
+  const size = d.size || 24, n = String(d.text).split("\n").length;
+  label({text:d.text, anchor:"middle", bold:true}, x, y+size*.35-(n-1)*size*.65, size, col, anim, false);
+}
+function paint(d, anim){
+  const col = "var(--" + (d.c || {dot:"ok", cross:"bad", ring:"hi"}[d.t] || "ink") + ")";
+  const [x, y, x2, y2] = d.p || [];
+  if (d.t === "dot") el("circle", {cx:x, cy:y, r:d.r || 9, fill:col, "fill-opacity":.85}, anim ? "pop" : "");
+  else if (d.t === "cross") el("path", {fill:"none", stroke:col, "stroke-width":4.5, "stroke-linecap":"round", d:`M${x-9} ${y-9}L${x+9} ${y+9}M${x+9} ${y-9}L${x-9} ${y+9}`}, anim ? "pop" : "");
+  else if (d.t === "ring") sketch(oval(x, y, d.r || 18, d.r || 18), col, anim);
+  else if (d.t === "path") sketch(d.d, col, anim, d);
+  else if (d.t === "line" || d.t === "arrow"){
+    // bend curva la línea: positivo hacia un lado, negativo hacia el otro
+    const len = Math.hypot(x2-x, y2-y) || 1, b = (d.bend || 0)*2;
+    const cx = (x+x2)/2 - (y2-y)/len*b, cy = (y+y2)/2 + (x2-x)/len*b;
+    sketch(`M${x} ${y}` + (b ? `Q${cx} ${cy} ${x2} ${y2}` : `L${x2} ${y2}`), col, anim, d);
+    if (d.t === "arrow"){
+      const g = Math.atan2(y2-cy, x2-cx), h = s => `${x2-15*Math.cos(g+s)} ${y2-15*Math.sin(g+s)}`;
+      sketch(`M${h(.45)}L${x2} ${y2}L${h(-.45)}`, col, anim, {rough:.4, delay:.5});
+    }
+  }
+  else if (d.t === "box"){
+    const r = Math.min(14, x2/2, y2/2), X = x+x2, Y = y+y2;
+    sketch(`M${x+r} ${y}L${X-r} ${y}Q${X} ${y} ${X} ${y+r}L${X} ${Y-r}Q${X} ${Y} ${X-r} ${Y}L${x+r} ${Y}Q${x} ${Y} ${x} ${Y-r}L${x} ${y+r}Q${x} ${y} ${x+r} ${y}`, col, anim, {double:true, ...d, fill:d.fill ?? true});
+    inside(d, x+x2/2, y+y2/2, col, anim);
+  }
+  else if (d.t === "ellipse"){
+    sketch(oval(x, y, x2/2, y2/2), col, anim, {double:true, ...d, fill:d.fill ?? true});
+    inside(d, x, y, col, anim);
+  }
+  else if (d.t === "icon") icon(d, x, y, col, anim);
+  else if (d.t === "mermaid") mermaidBox(d, anim);
+  else if (d.t === "text") label(d, x, y, d.size || 20, col, anim);
+}
+function icon(d, x, y, col, anim){
+  const size = d.size || 72, name = String(d.name).split(/[-_ ]/).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join("");
+  const node = window.lucide && lucide.icons[name];
+  if (node){
+    const g = el("g", {transform:`translate(${x-size/2} ${y-size/2}) scale(${size/24})`, fill:"none", stroke:col, "stroke-width":Math.max(3, size/22)*24/size, "stroke-linecap":"round", "stroke-linejoin":"round"});
+    node.forEach(([tag, at], i) => el(tag, {...at, pathLength:1, ...(anim ? {style:"animation-delay:" + (i*.12).toFixed(2) + "s"} : {})}, anim ? "trace" : "", g));
+  } else {
+    if (window.lucide) console.warn("Ícono desconocido:", d.name);
+    sketch(oval(x, y, size/2, size/2), col, anim, {fill:true});
+    if (!d.text) label({text:d.name, anchor:"middle"}, x, y+5, 14, col, anim, false);
+  }
+  if (d.text) label({text:d.text, anchor:"middle", bold:d.bold}, x, y+size/2+26, d.textSize || 20, col, anim);
+}
+function mermaidBox(d, anim){
+  const [x, y, w, h] = d.p || AREA, g = el("g", {}), o = diagram(d.mermaid);
+  const put = code => {
+    if (!code){ // sin Mermaid: al menos se lee el contenido
+      const keep = root; root = g;
+      label({text:(o.error ? "Diagrama con error: " + o.error + "\n" : "") + d.mermaid}, x+20, y+30, 18, "var(--ink)", anim);
+      root = keep; return;
+    }
+    g.innerHTML = code;
+    const s = g.querySelector("svg"); if (!s) return;
+    s.removeAttribute("style");
+    for (const [k, v] of Object.entries({x, y, width:w, height:h})) s.setAttribute(k, v);
+    if (!anim) return;
+    // aparece por partes: cada nodo y, entre medio, sus flechas
+    const show = (sel, shift) => { const l = [...s.querySelectorAll(sel)]; l.forEach((e, i) =>
+      e.style.animation = `fade .5s ${((i+shift)/l.length*stepMs*.75/1000).toFixed(2)}s both`); };
+    show(".node", 0); show(".edgePaths path, .flowchart-link", .6); show(".edgeLabels > *", .8);
+  };
+  if (o.svg || o.error) put(o.svg); else o.ready.then(c => { if (g.isConnected) put(c); });
+}
+// Separa listas de puntos y asigna a cada elemento su momento (0..1) dentro de la frase.
+function plan(step){
+  const out = [], draw = step.draw || [];
+  draw.forEach((d, i) => {
+    let at = d.at ?? i / draw.length * .8;
+    if (d.on){
+      const k = step.say.toLowerCase().indexOf(d.on.toLowerCase());
+      if (k >= 0) at = k / step.say.length; else console.warn("No está en la frase:", d.on);
+    }
+    if (d.pts) d.pts.forEach((p, j) => out.push({at:Math.min(at + j*.03, .97), d:{...d, p}}));
+    else out.push({at:Math.min(at, .97), d});
+  });
+  return out.sort((a, b) => a.at - b.at);
+}
+function paintNow(list){ (list || []).forEach(d => d.pts ? d.pts.forEach(p => paint({...d, p}, false)) : paint(d, false)); }
+function drawBefore(i){ // deja la pizarra como estaba justo antes del paso i
+  svg.replaceChildren();
+  let from = i; while (from > 0 && !lesson.steps[from].clear) from--;
+  for (let k = from; k <= i; k++){
+    paintNow(lesson.steps[k].base);
+    if (k < i) paintNow(lesson.steps[k].draw);
+  }
+}
+
+/* ---- reproducción ---- */
+function stopAll(){
+  run++; timers.forEach(t => { clearTimeout(t); clearInterval(t); }); timers = [];
+  utter = null; if (synth) synth.cancel();
+}
+function ui(){
+  if (!lesson) return;
+  $("title").textContent = lesson.title;
+  $("lesson").value = String(lessons.indexOf(lesson));
+  $("pause").textContent = state === "playing" ? "Pausa" : "Continuar";
+  $("count").textContent = `${idx+1} / ${lesson.steps.length}`;
+  $("prev").disabled = idx === 0; $("next").disabled = idx >= lesson.steps.length-1;
+  $("voice").disabled = $("mute").checked;
+}
+function takePending(){ // pasa a lo nuevo; true si había algo
+  if (!pending) return false;
+  const p = pending, l = lessons.find(l => l.key === p.key);
+  pending = null;
+  if (!l || !l.steps[p.step]) return false;
+  lesson = l; play(p.step); return true;
+}
+function play(i){
+  if (!lesson) return;
+  stopAll();
+  if (pending && pending.key === lesson.key && pending.step === i) pending = null;
+  const me = run, step = lesson.steps[i], rate = +$("rate").value, len = step.say.length;
+  idx = i; state = "playing"; $("start").hidden = true; ui();
+  $("caption").textContent = step.say;
+  drawBefore(i);
+  stepMs = len / (cps*rate) * 1000;
+  const queue = plan(step), est = () => len / (cps*rate) * 1000 + 300;
+  let t0 = 0, heard = -1, heardT = 0, done = false, silent = false;
+  let ultimo = 0;
+
+  const finish = () => {
+    if (done || me !== run) return;
+    done = true;
+    queue.splice(0).forEach(q => paint(q.d, true));
+    timers.push(setTimeout(() => {
+      if (me !== run || takePending()) return;
+      if (idx+1 < lesson.steps.length) return play(idx+1);
+      state = "ended"; ui();
+      $("start").textContent = "Ver de nuevo"; $("start").hidden = $("mute").checked;
+      $("start").style.cssText = "top:94%;font-size:18px;padding:8px 20px";
+    }, 500));
+  };
+  const begin = () => {
+    if (t0 || me !== run) return;
+    t0 = performance.now();
+    timers.push(setInterval(() => {
+      if (done || me !== run) return;
+      const now = performance.now();
+      // Si la voz informa las palabras, manda ella; si no, el tiempo estimado.
+      // Sin voz: el dibujo avanza solo mientras suena la llamada (window.HABLA).
+      const dt = now - (ultimo || now); ultimo = now;
+      if (silent && conDetector && window.HABLA !== true) t0 += dt;
+      const p = heard >= 0 ? (heard + Math.min((now-heardT)/1000*cps*rate, 12)) / len : (now-t0) / est();
+      while (queue.length && queue[0].at <= p) paint(queue.shift().d, true);
+      if (now-t0 > (silent ? est() : est()*2 + 5000)) finish();
+    }, 50));
+  };
+  const goSilent = why => {
+    if (silent || done || me !== run) return;
+    silent = true; heard = -1; utter = null; if (synth) synth.cancel();
+    $("msg").textContent = why ? "Sin voz (" + why + "): sigo con el dibujo y el texto." : "";
+    begin();
+  };
+
+  if ($("mute").checked) return goSilent("");
+  if (!synth || !window.SpeechSynthesisUtterance) return goSilent("este navegador no la tiene");
+  const u = utter = new SpeechSynthesisUtterance(step.say);
+  const v = voices.find(v => v.voiceURI === $("voice").value);
+  if (v) u.voice = v;
+  u.lang = v ? v.lang : "es-CL"; u.rate = rate;
+  u.onstart = () => { if (me === run && !silent){ $("msg").textContent = ""; begin(); } };
+  u.onboundary = e => { if (me === run && !silent){ begin(); heard = e.charIndex; heardT = performance.now(); } };
+  u.onend = () => {
+    if (me !== run || silent) return;
+    const s = (performance.now()-t0) / 1000;
+    if (t0 && s > 1) cps = Math.min(25, Math.max(8, cps*.5 + len/(s*rate)*.5));
+    finish();
+  };
+  u.onerror = e => goSilent(e.error || "error");
+  timers.push(setTimeout(() => synth.speak(u), 60)); // cancel() y speak() pegados a veces se pierden
+  timers.push(setTimeout(() => { if (!t0) goSilent("la voz no respondió; prueba otra"); }, 6000));
+}
+// La pausa del navegador falla con voces en línea: se corta y al continuar se repite la frase actual.
+function toggle(){
+  if (state === "playing"){ stopAll(); state = "paused"; ui(); }
+  else if (state === "paused" || !takePending()) play(idx);
+}
+function openLesson(l){
+  stopAll(); lesson = l; idx = 0; state = "idle"; pending = null;
+  $("caption").textContent = ""; drawBefore(0); ui();
+  $("start").textContent = "Empezar"; $("start").style.cssText = ""; $("start").hidden = $("mute").checked;
+}
+
+/* ---- lecciones en vivo: relee lecciones.js cada 2 s ---- */
+let lastJson = "", fails = 0;
+function norm(l, where){ // valida y deja {mermaid:"..."} como un dibujo más
+  return (l || []).map(d => {
+    const bad = m => { throw Error(where + ": " + m); };
+    if (d && typeof d.mermaid === "string") d = {...d, t:"mermaid"};
+    const good = p => Array.isArray(p) && p.every(Number.isFinite);
+    if (d && d.t === "path" && typeof d.d === "string") return d;
+    if (d && d.t === "mermaid" && d.mermaid){ if (d.p && !(good(d.p) && d.p.length >= 4)) bad("p de mermaid"); return d; }
+    const n = d && LEN[d.t];
+    if (!n) bad("dibujo desconocido: " + JSON.stringify(d));
+    if (!(d.pts || [d.p]).every(p => good(p) && p.length >= n)) bad("coordenadas malas en " + d.t);
+    if (d.t === "icon" && !d.name) bad("ícono sin name");
+    return d;
+  });
+}
+function check(data){ // lanza error si algo está mal, para no reemplazar lo que ya funciona
+  if (!Array.isArray(data) || !data.length) throw Error("no hay lecciones (¿archivo a medio escribir?)");
+  const seen = {};
+  return data.map(l => {
+    if (!l || !l.title || !Array.isArray(l.steps) || !l.steps.length) throw Error("lección sin title o steps");
+    const steps = l.steps.map((s, i) => {
+      const where = `"${l.title}", paso ${i+1}`;
+      if (!s || typeof s.say !== "string" || !s.say) throw Error(where + ": falta say");
+      return {...s, base:norm(s.base, where), draw:norm([...(s.draw || []), ...(s.mermaid ? [{mermaid:s.mermaid}] : [])], where)};
+    });
+    seen[l.title] = (seen[l.title] || 0) + 1;
+    return {...l, steps, key:l.title + "#" + seen[l.title]};
+  });
+}
+function receive(data){
+  const json = JSON.stringify(data);
+  if (json === lastJson) return;
+  const fresh = check(data), old = lessons;
+  lastJson = json; lessons = fresh;
+  for (const l of lessons) for (const s of l.steps) for (const d of [...s.base, ...s.draw]) if (d.mermaid) diagram(d.mermaid);
+  $("lesson").replaceChildren(...lessons.map((l, i) => new Option(l.title, i)));
+  if (!old) return openLesson(lessons[lessons.length-1]); // al abrir: lo más reciente
+  // ¿Qué se agregó? Lección nueva desde el paso 1, o pasos nuevos al final de una existente.
+  let news = null;
+  for (const l of lessons){
+    const o = old.find(o => o.key === l.key), n = o ? o.steps.length : 0;
+    if (l.steps.length > n) news = {key:l.key, step:n};
+  }
+  const same = lessons.find(l => l.key === lesson.key);
+  if (!same && !news) return openLesson(lessons[lessons.length-1]);
+  if (same){ lesson = same; idx = Math.min(idx, lesson.steps.length-1); }
+  ui();
+  if (!news) return;
+  // Con voz, los pasos agregados a la lección en curso llegan solos al avanzar.
+  const mute = $("mute").checked;
+  if (!mute && state === "playing" && news.key === lesson.key) return;
+  if (!pending || pending.key !== news.key) pending = news;
+  if (mute && state !== "playing"){ // automático: da unos segundos para que empiece la voz de la llamada
+    $("start").hidden = true; $("msg").textContent = ""; esperando = performance.now();
+    const l = lessons.find(l => l.key === pending.key); if (l){ lesson = l; idx = pending.step; drawBefore(idx); ui(); } // pizarra limpia mientras espera la voz
+  }
+  else if (state === "ended") takePending();
+  else if (state !== "playing") $("msg").textContent = "Hay una explicación nueva: pulsa " + (state === "idle" ? "Empezar." : "Continuar.");
+}
+function poll(){
+  window.LECCIONES = undefined;
+  const s = document.createElement("script");
+  const end = () => {
+    s.remove();
+    try { receive(window.LECCIONES); if (fails > 1) $("msg").textContent = ""; fails = 0; }
+    catch (e){ if (++fails > 1) $("msg").textContent = "lecciones.js: " + e.message + ". Sigo con lo último que funcionaba."; }
+    setTimeout(poll, 300);
+  };
+  s.onload = s.onerror = end;
+  s.src = "lecciones.js?t=" + Date.now();
+  document.head.appendChild(s);
+}
+
+/* ---- voces y controles ---- */
+const store = (k, v) => { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch { return null; } };
+function loadVoices(){
+  if (!synth) return;
+  const score = v => (/natural/i.test(v.name) ? 10 : 0) + (/^es[-_]CL/i.test(v.lang) ? 5 : 0);
+  voices = synth.getVoices().filter(v => /^es/i.test(v.lang)).sort((a, b) => score(b)-score(a) || a.name.localeCompare(b.name));
+  const keep = store("pizarra-voz");
+  $("voice").replaceChildren(...(voices.length ? voices.map(v => new Option(v.name.replace(/^Microsoft /, ""), v.voiceURI)) : [new Option("Voz del sistema", "")]));
+  if (voices.some(v => v.voiceURI === keep)) $("voice").value = keep;
+}
+const again = () => { ui(); if (state === "playing") play(idx); };
+$("start").onclick = () => { if (!takePending()) play(0); };
+$("pause").onclick = toggle;
+$("repeat").onclick = () => play(idx);
+$("prev").onclick = () => lesson && play(Math.max(0, idx-1));
+$("next").onclick = () => lesson && play(Math.min(lesson.steps.length-1, idx+1));
+$("voice").onchange = () => { store("pizarra-voz", $("voice").value); again(); };
+$("rate").onchange = () => { store("pizarra-vel", $("rate").value); again(); };
+$("mute").onchange = () => { store("pizarra-sinvoz", $("mute").checked ? "1" : "0"); again(); };
+$("lesson").onchange = () => openLesson(lessons[+$("lesson").value]);
+addEventListener("keydown", e => {
+  if (e.target.tagName === "SELECT" || (e.key === " " && /BUTTON|INPUT/.test(e.target.tagName))) return;
+  if (e.key === " "){ e.preventDefault(); toggle(); }
+  else if (e.key === "ArrowRight") $("next").click();
+  else if (e.key === "ArrowLeft") $("prev").click();
+});
+addEventListener("pagehide", stopAll);
+$("rate").value = store("pizarra-vel") || "1"; if (!$("rate").value) $("rate").value = "1";
+$("mute").checked = store("pizarra-sinvoz") !== "0";
+loadVoices(); if (synth) synth.onvoiceschanged = loadVoices;
+lib("rough").then(redraw); lib("lucide").then(redraw);
+if (dark.addEventListener) dark.addEventListener("change", () => { diagrams = {}; redraw(); });
+/* ---- señal de voz: senal.ps1 avisa cuando suena la llamada ---- */
+let esperando = 0, conDetector = false;
+function escuchar(){
+  const s = document.createElement("script");
+  const end = () => {
+    s.remove();
+    // empieza cuando hay voz; si no llega la señal en 20 s, dibuja igual
+    if (esperando && pending && (window.HABLA === true || performance.now() - esperando > 12000)){ conDetector = false; esperando = 0; takePending(); }
+    setTimeout(escuchar, 150);
+  };
+  s.onload = s.onerror = end; s.src = "senal.js?t=" + Date.now(); document.head.appendChild(s);
+}
+escuchar();
+poll();
+</script>
+</body>
+</html>
